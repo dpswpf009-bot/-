@@ -55,6 +55,8 @@ li .n{color:var(--mut);width:26px;font-size:12.5px}li .v{flex:1;font-size:17px}l
   </div>
   <div class="row" style="margin-top:10px">
     <button id="camBtn" style="flex:1">카메라 시작</button>
+    <label class="btn sub" for="photo" style="flex:1;display:block;text-align:center;font-weight:600;border-radius:10px;padding:11px 14px;background:var(--bg);color:var(--tx);border:1px solid var(--ln);cursor:pointer">📷 사진으로 읽기</label>
+    <input id="photo" type="file" accept="image/*" capture="environment" style="display:none">
   </div>
 </div>
 
@@ -64,6 +66,7 @@ li .n{color:var(--mut);width:26px;font-size:12.5px}li .v{flex:1;font-size:17px}l
 </div>
 
 <div id="msg"></div>
+<div class="note" id="dbg" style="margin:-4px 2px 10px">마지막 인식: 없음</div>
 
 <div class="card">
   <div class="head"><span>이 렉에서 스캔한 운송장 <span id="cnt">0</span>건</span></div>
@@ -139,7 +142,7 @@ function render() {
 /* ---- 기록 ---- */
 function isRack(text, fmt) {
   if (CONFIG.RACK_REGEX) return CONFIG.RACK_REGEX.test(text);
-  return window.ZXing && fmt === ZXing.BarcodeFormat.QR_CODE;
+  return fmt === 'qr_code' || (window.ZXing && fmt === ZXing.BarcodeFormat.QR_CODE);
 }
 function setRack(v) {
   v = v.trim();
@@ -203,8 +206,13 @@ setInterval(flush, 6000);
 addEventListener('online', flush);
 
 /* ---- 카메라 ---- */
-let reader = null, lastText = '', lastAt = 0;
+let reader = null, lastText = '', lastAt = 0, tries = 0;
+function fmtName(f) {
+  if (typeof f === 'string') return f;
+  try { return ZXing.BarcodeFormat[f] || String(f); } catch (e) { return String(f); }
+}
 function onDecode(text, fmt) {
+  $('dbg').textContent = '마지막 인식: ' + text + '  (' + fmtName(fmt) + ')';
   const now = Date.now();
   if (text === lastText && now - lastAt < 2500) { lastAt = now; return; }
   lastText = text; lastAt = now;
@@ -216,19 +224,55 @@ async function startCam() {
   const hints = new Map();
   hints.set(ZXing.DecodeHintType.TRY_HARDER, true);
   const F = ZXing.BarcodeFormat;
-  hints.set(ZXing.DecodeHintType.POSSIBLE_FORMATS, [F.QR_CODE, F.CODE_128, F.CODE_39, F.CODE_93, F.ITF, F.EAN_13, F.EAN_8, F.CODABAR]);
+  hints.set(ZXing.DecodeHintType.POSSIBLE_FORMATS, [F.QR_CODE, F.DATA_MATRIX, F.PDF_417, F.AZTEC, F.CODE_128, F.CODE_39, F.CODE_93, F.ITF, F.EAN_13, F.EAN_8, F.CODABAR]);
   reader = new ZXing.BrowserMultiFormatReader(hints, 250);
   try {
     await reader.decodeFromConstraints(
-      { video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } } },
+      { video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } } },
       $('video'),
-      (res) => { if (res) onDecode(res.getText(), res.getBarcodeFormat()); });
-    $('ph').style.display = 'none'; $('camBtn').textContent = '카메라 끄기'; camOn = true;
+      (res) => {
+        tries++;
+        if (res) onDecode(res.getText(), res.getBarcodeFormat());
+        else if (tries % 8 === 0 && Date.now() - lastAt > 3000) { const v = $('video'); $('dbg').textContent = '찾는 중… 시도 ' + tries + '회 · 영상 ' + v.videoWidth + 'x' + v.videoHeight; }
+      });
+    $('ph').style.display = 'none'; $('camBtn').textContent = '카메라 끄기'; camOn = true; startNative();
   } catch (e) { say('카메라를 열 수 없습니다. 브라우저의 카메라 권한을 허용해 주세요.', 'bad'); }
 }
 let camOn = false;
-function stopCam() { try { reader && reader.reset(); } catch (e) {} camOn = false; $('ph').style.display = ''; $('camBtn').textContent = '카메라 시작'; }
+let nativeTimer = null;
+function startNative() {          // 휴대폰 기본 인식기(안드로이드 크롬 등)가 있으면 함께 사용
+  if (!('BarcodeDetector' in window) || nativeTimer) return;
+  let det, busy = false;
+  try { det = new BarcodeDetector(); } catch (e) { return; }
+  nativeTimer = setInterval(async () => {
+    const v = $('video');
+    if (busy || !camOn || v.readyState < 2) return;
+    busy = true;
+    try { const r = await det.detect(v); r.forEach(x => x.rawValue && onDecode(x.rawValue, x.format)); } catch (e) {}
+    busy = false;
+  }, 250);
+}
+function stopCam() { if (nativeTimer) { clearInterval(nativeTimer); nativeTimer = null; } try { reader && reader.reset(); } catch (e) {} camOn = false; $('ph').style.display = ''; $('camBtn').textContent = '카메라 시작'; }
 $('camBtn').onclick = () => camOn ? stopCam() : startCam();
+
+/* 사진으로 읽기: 실시간 인식이 안 될 때 고해상도 사진 한 장씩 해독 */
+$('photo').addEventListener('change', async e => {
+  const f = e.target.files[0]; e.target.value = ''; if (!f) return;
+  say('사진에서 읽는 중…');
+  const url = URL.createObjectURL(f); let found = [];
+  try {
+    if ('BarcodeDetector' in window) {
+      try { const bmp = await createImageBitmap(f); found = (await new BarcodeDetector().detect(bmp)).filter(x => x.rawValue).map(x => [x.rawValue, x.format]); } catch (er) {}
+    }
+    if (!found.length && window.ZXing) {
+      const hints = new Map(); hints.set(ZXing.DecodeHintType.TRY_HARDER, true);
+      try { const r = await new ZXing.BrowserMultiFormatReader(hints).decodeFromImageUrl(url); found = [[r.getText(), r.getBarcodeFormat()]]; } catch (er) {}
+    }
+  } finally { URL.revokeObjectURL(url); }
+  if (!found.length) { say('사진에서 코드를 찾지 못했습니다. 코드가 크게 선명하게 나오게 다시 찍어 주세요.', 'bad'); beep(300); return; }
+  lastText = ''; found.sort((a, b) => (isRack(b[0], b[1]) ? 1 : 0) - (isRack(a[0], a[1]) ? 1 : 0));   // 렉 코드를 먼저 처리
+  found.forEach(([t, fm]) => onDecode(t, fm));
+});
 
 render(); flush();
 </script>
